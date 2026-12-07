@@ -6,7 +6,7 @@ set -euo pipefail
 # ===================================
 SCRIPT_NAME="$(basename "$0")"
 readonly SCRIPT_NAME
-readonly VERSION="1.0.0"
+readonly VERSION="2.0.0"
 
 # ===================================
 # COLORS
@@ -28,6 +28,7 @@ fi
 # ===================================
 DEBUG=false
 QUIET=false
+COMMAND=""
 
 readonly AI_PATHS=(
 	.claude
@@ -35,6 +36,12 @@ readonly AI_PATHS=(
 	CLAUDE.local.md
 	.mcp.json
 	.mcp-memory
+	.agents
+	.atl
+	.codex
+	.gemini
+	.opencode
+	.windsurf
 	AGENTS.md
 	GEMINI.md
 	.cursor
@@ -46,8 +53,11 @@ readonly BLOCK_BEGIN="# >>> aiignorectl >>>"
 readonly BLOCK_END="# <<< aiignorectl <<<"
 readonly LEGACY_BLOCK_BEGIN="# >>> local-ignore-ai-config >>>"
 readonly LEGACY_BLOCK_END="# <<< local-ignore-ai-config <<<"
+# First line of the sparse-checkout file, marking it as ours.
+readonly SPARSE_MARKER="# aiignorectl"
 
 EXCLUDE_FILE=""
+SPARSE_FILE=""
 
 # ===================================
 # LOGGING FUNCTIONS
@@ -85,6 +95,7 @@ setup_repository() {
 	EXCLUDE_FILE="$(git rev-parse --git-path info/exclude)"
 	mkdir -p "$(dirname "$EXCLUDE_FILE")"
 	touch "$EXCLUDE_FILE"
+	SPARSE_FILE="$(git rev-parse --git-path info/sparse-checkout)"
 	debug "Exclude file: $EXCLUDE_FILE"
 }
 
@@ -104,6 +115,23 @@ strip_block() {
 	rm -f "$tmp"
 }
 
+sparse_enabled() {
+	[[ "$(git config --get core.sparseCheckout || true)" == true ]]
+}
+
+# Refuse to touch a sparse-checkout this script did not create.
+require_own_sparse() {
+	sparse_enabled || return 0
+	[[ "$(head -n 1 "$SPARSE_FILE" 2>/dev/null)" == "$SPARSE_MARKER" ]] ||
+		die "Sparse-checkout is already configured by something else ($SPARSE_FILE); not touching it."
+}
+
+# Drop flags set by aiignorectl < 2.0; sparse-checkout manages skip-worktree now.
+clear_legacy_flags() {
+	git ls-files -z -- "${AI_PATHS[@]}" |
+		xargs -0 -r git update-index --no-skip-worktree --no-assume-unchanged --
+}
+
 remove_exclude_blocks() {
 	strip_block "$BLOCK_BEGIN" "$BLOCK_END"
 	strip_block "$LEGACY_BLOCK_BEGIN" "$LEGACY_BLOCK_END"
@@ -120,8 +148,10 @@ ${BOLD}USAGE:${NC}
   $SCRIPT_NAME [OPTIONS] COMMAND
 
 ${BOLD}COMMANDS:${NC}
-  ${GREEN}hide${NC}               Exclude AI config paths and hide tracked ones from git status
-  ${GREEN}unhide${NC}             Remove the exclude block and restore normal tracking
+  ${GREEN}hide${NC}               Exclude untracked AI config paths and remove tracked ones
+                     from the working tree (sparse-checkout)
+  ${GREEN}unhide${NC}, ${GREEN}undo${NC}       Undo hide: disable sparse-checkout, restoring every file,
+                     and remove the exclude block
   ${GREEN}status${NC}             Show the exclude block and hidden tracked files
   ${GREEN}help${NC}               Show this help message
   ${GREEN}version${NC}            Show script version
@@ -134,17 +164,20 @@ ${BOLD}OPTIONS:${NC}
 
 ${BOLD}NOTES:${NC}
   Run inside the target repository. Untracked paths are excluded through
-  .git/info/exclude; tracked ones are flagged skip-worktree and
-  assume-unchanged (the latter survives sparse-checkout).
+  .git/info/exclude; tracked ones are left out of the working tree with a
+  non-cone sparse-checkout, so they stay out across pulls and branch
+  switches. Tracked files with local edits are kept. Undo never overwrites
+  your own files.
 
 ${BOLD}EXAMPLES:${NC}
   $SCRIPT_NAME hide
   $SCRIPT_NAME status
-  $SCRIPT_NAME unhide
+  $SCRIPT_NAME undo
 EOF
 }
 
 cmd_hide() {
+	require_own_sparse
 	remove_exclude_blocks
 	{
 		echo "$BLOCK_BEGIN"
@@ -153,35 +186,39 @@ cmd_hide() {
 	} >>"$EXCLUDE_FILE"
 	log "Excluded untracked paths via $EXCLUDE_FILE"
 
-	local file count=0
-	while IFS= read -r -d '' file; do
-		git update-index --skip-worktree --assume-unchanged -- "$file"
-		debug "Hidden: $file"
-		count=$((count + 1))
-	done < <(list_tracked_paths)
+	clear_legacy_flags
+	git sparse-checkout set --no-cone "$SPARSE_MARKER" '/*' "${AI_PATHS[@]/#/!/}"
 
-	success "Hidden $count tracked file(s) from git status."
+	local count
+	count="$(git ls-files -t -- "${AI_PATHS[@]}" | grep -c '^S' || true)"
+	success "Removed $count tracked AI file(s) from the working tree. Undo with '$SCRIPT_NAME undo'."
 }
 
 cmd_unhide() {
+	require_own_sparse
 	remove_exclude_blocks
 	log "Removed exclude block from $EXCLUDE_FILE"
 
-	local file count=0
-	while IFS= read -r -d '' file; do
-		git update-index --no-skip-worktree --no-assume-unchanged -- "$file"
-		debug "Restored: $file"
-		count=$((count + 1))
-	done < <(list_tracked_paths)
+	if sparse_enabled; then
+		git sparse-checkout disable
+		log "Disabled sparse-checkout"
+	fi
+	clear_legacy_flags
 
-	success "Restored $count tracked file(s) to normal tracking."
+	success "Restored $(git ls-files -- "${AI_PATHS[@]}" | wc -l) tracked AI file(s)."
 }
 
 cmd_status() {
 	printf "${BOLD}Exclude block:${NC}\n"
 	awk -v b="$BLOCK_BEGIN" -v e="$BLOCK_END" '$0==b{p=1} p{print} $0==e{p=0}' "$EXCLUDE_FILE"
-	printf "\n${BOLD}Hidden tracked files${NC} (S = skip-worktree, h = assume-unchanged):\n"
-	git ls-files -v -- "${AI_PATHS[@]}" | grep -E '^[Sh]' || echo "(none)"
+	printf "\n${BOLD}Sparse-checkout:${NC} "
+	if sparse_enabled; then
+		echo "enabled ($SPARSE_FILE)"
+	else
+		echo "disabled"
+	fi
+	printf "\n${BOLD}Hidden tracked files:${NC}\n"
+	git ls-files -t -- "${AI_PATHS[@]}" | grep '^S' || echo "(none)"
 }
 
 cmd_version() {
@@ -214,6 +251,7 @@ parse_arguments() {
 			die "Unknown option: $1"
 			;;
 		*)
+			[[ -n "$COMMAND" ]] || COMMAND="$1"
 			shift
 			;;
 		esac
@@ -224,16 +262,16 @@ parse_arguments() {
 # MAIN
 # ===================================
 main() {
-	local command="${1:-help}"
 	parse_arguments "$@"
+	local command="${COMMAND:-help}"
 
 	case "$command" in
-	hide | unhide | status) setup_repository ;;
+	hide | unhide | undo | status) setup_repository ;;
 	esac
 
 	case "$command" in
 	hide) cmd_hide ;;
-	unhide) cmd_unhide ;;
+	unhide | undo) cmd_unhide ;;
 	status) cmd_status ;;
 	help) cmd_help ;;
 	version) cmd_version ;;
