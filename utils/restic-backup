@@ -6,7 +6,7 @@ set -euo pipefail
 # ===================================
 SCRIPT_NAME=$(basename "$0")
 readonly SCRIPT_NAME
-readonly VERSION="1.1.0"
+readonly VERSION="1.2.0"
 
 # ===================================
 # COLORS
@@ -37,6 +37,13 @@ PASSWORD_FILE=""
 SNAPSHOT="latest"
 DESTINATION="$HOME/Restore/restic"
 COMMAND="help"
+DRY_RUN=false
+PRUNE_AFTER_CREATE=true
+KEEP_LAST=3
+KEEP_DAILY=7
+KEEP_WEEKLY=4
+KEEP_MONTHLY=6
+KEEP_YEARLY=0
 DIRS_TO_BACKUP=(
 	"$HOME/.ssh"
 	"$HOME/.gitconfig"
@@ -225,9 +232,10 @@ ${BOLD}USAGE:${NC}
 
 ${BOLD}COMMANDS:${NC}
   ${GREEN}init${NC}                Initialize an explicitly configured repository
-  ${GREEN}create${NC}              Create an incremental snapshot
+  ${GREEN}create${NC}              Create an incremental snapshot, then apply the retention policy
   ${GREEN}list${NC}                List snapshots
   ${GREEN}restore${NC}             Restore a snapshot into a dedicated directory
+  ${GREEN}prune${NC}               Apply the retention policy, then delete unreferenced data
   ${GREEN}check${NC}               Check repository metadata
   ${GREEN}help${NC}                Show this help message
   ${GREEN}version${NC}             Show version
@@ -237,6 +245,15 @@ ${BOLD}REPOSITORY OPTIONS:${NC}
   ${YELLOW}--repo <REPOSITORY>${NC}         SFTP URL, an existing mounted SMB path, or a local absolute path
   ${YELLOW}--password-file <FILE>${NC}     File containing the Restic password; must be mode 600
   ${YELLOW}--config <FILE>${NC}            Non-executable key=value config file
+
+${BOLD}RETENTION OPTIONS:${NC}
+  ${YELLOW}--keep-last <N>${NC}             Keep the N most recent snapshots (default: $KEEP_LAST)
+  ${YELLOW}--keep-daily <N>${NC}            Keep the last snapshot of each of N days (default: $KEEP_DAILY)
+  ${YELLOW}--keep-weekly <N>${NC}           ... of N weeks (default: $KEEP_WEEKLY)
+  ${YELLOW}--keep-monthly <N>${NC}          ... of N months (default: $KEEP_MONTHLY)
+  ${YELLOW}--keep-yearly <N>${NC}           ... of N years (default: $KEEP_YEARLY)
+  ${YELLOW}--no-prune${NC}                  With create: skip the retention pass that normally follows the snapshot
+  ${YELLOW}--dry-run${NC}                   With prune: show what would be removed, delete nothing
 
 ${BOLD}BACKUP OPTIONS:${NC}
   ${YELLOW}--dirs <D1,D2>${NC}             Replace the default source paths
@@ -248,6 +265,13 @@ ${BOLD}BACKUP OPTIONS:${NC}
   ${YELLOW}-h, --help${NC}                  Show help
   ${YELLOW}-v, --version${NC}               Show version
 
+${BOLD}RETENTION:${NC}
+  restic never frees space on its own: a snapshot keeps every file it contained, even
+  deleted ones. prune removes snapshots outside the keep-* policy (the union of all
+  rules; snapshots are grouped by host and paths) and then the data nobody references.
+  create runs it automatically after a successful snapshot (--no-prune to skip); the
+  prune command applies it on its own, and --dry-run previews it without deleting.
+
 ${BOLD}CONFIGURATION:${NC}
   Precedence: CLI options, config file, environment variables.
   Config keys: backend, repository, password_file.
@@ -257,6 +281,8 @@ ${BOLD}EXAMPLES:${NC}
   $SCRIPT_NAME --backend sftp --repo 'sftp:user@host:/srv/restic' --password-file ~/.config/restic/password init
   $SCRIPT_NAME --backend local --repo /mnt/backups/restic --password-file ~/.config/restic/password init
   $SCRIPT_NAME --config ~/.config/restic-backup/config create
+  $SCRIPT_NAME --config ~/.config/restic-backup/config --no-prune create
+  $SCRIPT_NAME --config ~/.config/restic-backup/config --dry-run prune
   $SCRIPT_NAME --config ~/.config/restic-backup/config --snapshot latest --dest ~/Restore/restic restore
 
 ${YELLOW}SMB note:${NC} mount the SMB share before running this script. SFTP is the preferred remote backend.
@@ -294,6 +320,20 @@ cmd_create() {
 	done
 	log "Creating incremental snapshot"
 	restic "${RESTIC_ARGS[@]}" backup "${exclude_args[@]}" "${sources[@]}"
+	if [[ "$PRUNE_AFTER_CREATE" == true ]]; then cmd_prune; fi
+}
+
+cmd_prune() {
+	local -a args=(--keep-last "$KEEP_LAST" --keep-daily "$KEEP_DAILY" --keep-weekly "$KEEP_WEEKLY"
+		--keep-monthly "$KEEP_MONTHLY" --keep-yearly "$KEEP_YEARLY")
+	if [[ "$DRY_RUN" == true ]]; then
+		log "Dry run: snapshots that the retention policy would remove"
+		restic "${RESTIC_ARGS[@]}" forget --dry-run "${args[@]}"
+		return 0
+	fi
+	log "Applying retention (last $KEEP_LAST, daily $KEEP_DAILY, weekly $KEEP_WEEKLY, monthly $KEEP_MONTHLY, yearly $KEEP_YEARLY)"
+	restic "${RESTIC_ARGS[@]}" forget --prune "${args[@]}"
+	success "Retention applied"
 }
 
 cmd_list() {
@@ -358,6 +398,26 @@ parse_arguments() {
 			SNAPSHOT="$2"
 			shift 2
 			;;
+		--keep-last | --keep-daily | --keep-weekly | --keep-monthly | --keep-yearly)
+			require_option_value "$@"
+			[[ "$2" =~ ^[0-9]+$ ]] || die "Invalid value for $1: '$2' (use a number)"
+			case "$1" in
+			--keep-last) KEEP_LAST="$2" ;;
+			--keep-daily) KEEP_DAILY="$2" ;;
+			--keep-weekly) KEEP_WEEKLY="$2" ;;
+			--keep-monthly) KEEP_MONTHLY="$2" ;;
+			--keep-yearly) KEEP_YEARLY="$2" ;;
+			esac
+			shift 2
+			;;
+		--no-prune)
+			PRUNE_AFTER_CREATE=false
+			shift
+			;;
+		--dry-run)
+			DRY_RUN=true
+			shift
+			;;
 		--dest)
 			require_option_value "$@"
 			DESTINATION="$2"
@@ -380,7 +440,7 @@ parse_arguments() {
 			exit 0
 			;;
 		-*) die "Unknown option: $1" ;;
-		init | create | list | restore | check | help | version)
+		init | create | list | restore | prune | check | help | version)
 			[[ "$COMMAND" == help ]] || die "Multiple commands specified: $COMMAND and $1"
 			COMMAND="$1"
 			shift
@@ -399,7 +459,7 @@ main() {
 	case "$COMMAND" in
 	help) cmd_help ;;
 	version) cmd_version ;;
-	init | create | list | restore | check)
+	init | create | list | restore | prune | check)
 		prepare_restic
 		"cmd_$COMMAND"
 		;;
