@@ -37,7 +37,8 @@ REPO=""
 ENV=""
 FILE=""
 INLINE=""
-readonly DEFAULT_FILE="secrets.yaml"
+readonly DEFAULT_FILES=(secrets.yaml secrets.yml secrets.toml)
+readonly YQ_HINT="apt install yq (the jq wrapper; provides yq and tomlq)"
 # Values to push, and every name present in the input (used by --prune)
 declare -A SECRETS=() VARS=() SECRET_NAMES=() VAR_NAMES=()
 FAILED=0
@@ -138,7 +139,7 @@ read_yaml_map() {
 }
 
 load_from_map_file() {
-	require_command "$PARSER" "pipx install yq (the jq wrapper, needs jq; provides yq and tomlq)"
+	require_command "$PARSER" "$YQ_HINT"
 	local other
 	other="$("$PARSER" -r '(. // {}) | if type != "object" then error("not a map") else keys[] end | select(. != "secrets" and . != "vars")' "$FILE" 2>/dev/null)" ||
 		die "Cannot read '$FILE': it must hold the secrets and vars sections."
@@ -146,6 +147,29 @@ load_from_map_file() {
 		die "'$FILE' has entries outside [secrets] and [vars] (YAML: secrets: and vars:): ${other//$'\n'/, }"
 	read_yaml_map ".secrets" secret
 	read_yaml_map ".vars" var
+}
+
+# True when the file holds only secrets/vars maps of valid names to single values
+valid_map_file() {
+	local parser=yq
+	[[ "$1" != *.toml ]] || parser=tomlq
+	require_command "$parser" "$YQ_HINT"
+	"$parser" -e 'type == "object" and length > 0 and all(to_entries[];
+		(.key == "secrets" or .key == "vars") and (.value | . == null or (type == "object" and all(to_entries[];
+			(.key | test("^[A-Za-z_][A-Za-z0-9_]*$")) and (.value | type != "object" and type != "array")))))' \
+		"$1" >/dev/null 2>&1
+}
+
+# Set FILE to the only default file in the expected format
+discover_file() {
+	local f found=()
+	for f in "${DEFAULT_FILES[@]}"; do
+		[[ -f "$f" ]] || continue
+		if valid_map_file "$f"; then found+=("$f"); else warn "Ignoring '$f': not in the secrets/vars format."; fi
+	done
+	((${#found[@]} > 0)) || die "No valid ${DEFAULT_FILES[*]} found. Provide --file or --inline."
+	((${#found[@]} == 1)) || die "Several files found (${found[*]}). Pick one with --file."
+	FILE="${found[0]}"
 }
 
 load_from_envfile() {
@@ -187,8 +211,8 @@ load_inline() {
 }
 
 load_entries() {
-	# The default file is only used when nothing else was asked for
-	if [[ -z "$FILE" && -z "$INLINE" ]]; then FILE="$DEFAULT_FILE"; fi
+	# Default files are only looked for when nothing else was asked for
+	if [[ -z "$FILE" && -z "$INLINE" ]]; then discover_file; fi
 	if [[ -n "$FILE" ]]; then
 		[[ -f "$FILE" ]] || die "File not found: $FILE"
 		case "${FILE##*.}" in
@@ -362,7 +386,7 @@ ${BOLD}COMMANDS:${NC}
 ${BOLD}OPTIONS:${NC}
   -r, --repo OWNER/REPO   Repository (default: detected)
   -e, --env NAME          Deployment environment
-  -f, --file PATH         YAML, TOML or .env file (default: $DEFAULT_FILE, unless --inline is given)
+  -f, --file PATH         YAML, TOML or .env file (see FILE FORMAT for the default)
   -i, --inline LIST       KEY=value,KEY2=value2 (delete also takes bare names)
       --vars              Treat inline and .env entries as variables (list/purge: variables only)
       --prune             With apply: delete remote entries missing from the file
@@ -374,6 +398,8 @@ ${BOLD}OPTIONS:${NC}
 ${BOLD}FILE FORMAT:${NC}
   YAML and TOML files hold two sections, secrets and vars. .env files are secrets (--vars: variables).
   Commented-out entries are ignored, and removed remotely by --prune.
+  Without --file or --inline, the one of ${DEFAULT_FILES[*]}
+  in the current directory that matches this format is used.
 
     secrets:                    [secrets]
       API_TOKEN: abc            API_TOKEN = "abc"
