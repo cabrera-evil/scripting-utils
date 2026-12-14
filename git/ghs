@@ -5,7 +5,8 @@ set -euo pipefail
 # METADATA
 # ===================================
 readonly SCRIPT_NAME="$(basename "$0")"
-readonly VERSION="2.0.1"
+readonly VERSION="3.0.0"
+readonly DESCRIPTION="Manage GitHub Actions secrets and variables from one file"
 
 # ===================================
 # COLORS
@@ -17,10 +18,9 @@ if [[ -t 1 ]] && [[ "${TERM:-}" != "dumb" ]]; then
 	readonly BLUE=$'\033[0;34m'
 	readonly MAGENTA=$'\033[0;35m'
 	readonly BOLD=$'\033[1m'
-	readonly DIM=$'\033[2m'
 	readonly NC=$'\033[0m'
 else
-	readonly RED='' GREEN='' YELLOW='' BLUE='' MAGENTA='' BOLD='' DIM='' NC=''
+	readonly RED='' GREEN='' YELLOW='' BLUE='' MAGENTA='' BOLD='' NC=''
 fi
 
 # ===================================
@@ -28,28 +28,37 @@ fi
 # ===================================
 DEBUG=false
 QUIET=false
+DRY_RUN=false
+PRUNE=false
+VARS_ONLY=false
+CONFIRM_YES=false
+COMMAND=""
 REPO=""
 ENV=""
-FILE="secrets.yaml"
+FILE=""
 INLINE=""
-CONFIRM_YES=false
-declare -A SECRETS
+readonly DEFAULT_FILE="secrets.yaml"
+# Values to push, and every name present in the input (used by --prune)
+declare -A SECRETS=() VARS=() SECRET_NAMES=() VAR_NAMES=()
+FAILED=0
+# yq or tomlq, chosen by the file extension (both take jq filters)
+PARSER=yq
 
 # ===================================
 # LOGGING FUNCTIONS
 # ===================================
-log() { [[ "$QUIET" != true ]] && printf "${BLUE}▶${NC} %s\n" "$*" || true; }
-warn() { printf "${YELLOW}⚠${NC} %s\n" "$*" >&2; }
-error() { printf "${RED}✗${NC} %s\n" "$*" >&2; }
-success() { [[ "$QUIET" != true ]] && printf "${GREEN}✓${NC} %s\n" "$*" || true; }
-debug() { [[ "$DEBUG" == true ]] && printf "${MAGENTA}⚈${NC} DEBUG: %s\n" "$*" >&2 || true; }
+log() { if [[ "$QUIET" != true ]]; then printf "${BLUE}[INFO]${NC} %s\n" "$*"; fi; }
+warn() { printf "${YELLOW}[WARN]${NC} %s\n" "$*" >&2; }
+error() { printf "${RED}[ERROR]${NC} %s\n" "$*" >&2; }
+success() { if [[ "$QUIET" != true ]]; then printf "${GREEN}[SUCCESS]${NC} %s\n" "$*"; fi; }
+debug() { if [[ "$DEBUG" == true ]]; then printf "${MAGENTA}[DEBUG]${NC} %s\n" "$*" >&2; fi; }
 die() {
 	error "$*"
 	exit 1
 }
 
 # ===================================
-# UTILITIES
+# UTILITY FUNCTIONS
 # ===================================
 require_command() {
 	local cmd="$1" hint="${2:-$1}"
@@ -61,9 +70,7 @@ detect_repo() {
 		echo "$REPO"
 		return
 	fi
-	if command -v gh >/dev/null 2>&1 &&
-		gh repo view --json nameWithOwner -q .nameWithOwner >/dev/null 2>&1; then
-		gh repo view --json nameWithOwner -q .nameWithOwner
+	if gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null; then
 		return
 	fi
 	local url
@@ -78,203 +85,313 @@ detect_repo() {
 }
 
 print_summary() {
+	if [[ "$QUIET" == true ]]; then return; fi
 	printf "\n${BOLD}GitHub Secrets CLI${NC}\n"
 	printf "Repo:        %s\n" "$REPO"
 	if [[ -n "$ENV" ]]; then printf "Environment: %s\n" "$ENV"; fi
 	if [[ -n "$FILE" ]]; then printf "File:        %s\n" "$FILE"; fi
-	if [[ -n "$INLINE" ]]; then printf "Inline:      %s\n" "$INLINE"; fi
+	# names only: inline pairs carry values
+	if [[ -n "$INLINE" ]]; then printf "Inline:      yes\n"; fi
+	if [[ "$DRY_RUN" == true ]]; then printf "Dry run:     nothing will be changed\n"; fi
 }
 
-is_yaml_file() {
-	case "${FILE##*.}" in yml | yaml) return 0 ;; *) return 1 ;; esac
+# add_entry <secret|var> <name> <value> <where>
+# Anything unreadable stops the run: a skipped entry would look "missing" to --prune.
+add_entry() {
+	local kind="$1" name="$2" value="$3" where="$4"
+	# never print the rejected text: it may be part of a value
+	[[ "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || die "Invalid name at $where."
+	# GitHub names are case-insensitive and listed in uppercase
+	if [[ "$kind" == var ]]; then VAR_NAMES["${name^^}"]=1; else SECRET_NAMES["${name^^}"]=1; fi
+	if [[ -z "$value" ]]; then
+		debug "No value for '$name'"
+		return
+	fi
+	if [[ "$kind" == var ]]; then VARS["$name"]="$value"; else SECRETS["$name"]="$value"; fi
 }
 
-load_secrets_from_yaml() {
-	require_command yq "yq (https://mikefarah.gitbook.io/yq/#install)"
-	# Only top-level scalar keys
-	mapfile -t keys < <(yq -r 'to_entries | map(select(.value|type=="string" or type=="number" or type=="bool")) | .[].key' "$FILE")
-	for key in "${keys[@]}"; do
-		local value
-		value="$(yq -r ".\"$key\"" "$FILE")"
-		[[ "$value" == "null" ]] && {
-			debug "Skipping '$key' (null)"
-			continue
-		}
-		SECRETS["$key"]="$value"
-	done
+default_kind() { if [[ "$VARS_ONLY" == true ]]; then echo var; else echo secret; fi; }
+
+# read_yaml_map <jq path> <secret|var>
+read_yaml_map() {
+	local path="$1" kind="$2" name type value entries filter
+	entries="$(mktemp)"
+	# NUL separated so multi-line values survive
+	filter="(${path} // {}) | if type != \"object\" then error(\"not a map\") else to_entries[] end"
+	filter+=" | .key, \"\\u0000\", (.value|type), \"\\u0000\", (.value | if . == null then \"\" elif type == \"object\" or type == \"array\" then \"\" else tostring | sub(\"\\n+\$\"; \"\") end), \"\\u0000\""
+	# parser messages can quote values, so they are not shown
+	if ! "$PARSER" -j "$filter" "$FILE" >"$entries" 2>/dev/null; then
+		rm -f "$entries"
+		die "Cannot read '$FILE': '${path}' must be a valid map of names to values."
+	fi
+	while IFS= read -r -d '' name && IFS= read -r -d '' type && IFS= read -r -d '' value; do
+		case "$type" in
+		object | array)
+			rm -f "$entries"
+			die "Entry under '${path}' in '$FILE' is not a single value."
+			;;
+		number) warn "'$name' is read as a number ($FILE); quote it if the exact text matters." ;;
+		esac
+		add_entry "$kind" "$name" "$value" "'${path}' in $FILE"
+	done <"$entries"
+	rm -f "$entries"
 }
 
-load_secrets_from_envfile() {
-	while IFS= read -r line; do
-		[[ -z "$line" || "$line" =~ ^[[:space:]]*# ]] && continue
-		if [[ "$line" =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]]; then
-			local k="${BASH_REMATCH[1]}" v="${BASH_REMATCH[2]}"
-			# strip surrounding quotes
-			v="${v%\"}"
-			v="${v#\"}"
-			v="${v%\'}"
-			v="${v#\'}"
-			SECRETS["$k"]="$v"
-		else
-			warn "Skipping invalid line: $line"
+load_from_map_file() {
+	require_command "$PARSER" "pipx install yq (the jq wrapper, needs jq; provides yq and tomlq)"
+	local other
+	other="$("$PARSER" -r '(. // {}) | if type != "object" then error("not a map") else keys[] end | select(. != "secrets" and . != "vars")' "$FILE" 2>/dev/null)" ||
+		die "Cannot read '$FILE': it must hold the secrets and vars sections."
+	[[ -z "$other" ]] ||
+		die "'$FILE' has entries outside [secrets] and [vars] (YAML: secrets: and vars:): ${other//$'\n'/, }"
+	read_yaml_map ".secrets" secret
+	read_yaml_map ".vars" var
+}
+
+load_from_envfile() {
+	local line kind k v q n=0
+	kind="$(default_kind)"
+	while IFS= read -r line || [[ -n "$line" ]]; do
+		n=$((n + 1))
+		line="${line%$'\r'}"
+		[[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
+		[[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]] ||
+			die "Cannot read line $n of $FILE (expected NAME=value)."
+		k="${BASH_REMATCH[2]}" v="${BASH_REMATCH[3]}"
+		q="${v:0:1}"
+		if [[ "$q" == '"' || "$q" == "'" ]]; then
+			[[ ${#v} -ge 2 && "${v: -1}" == "$q" ]] ||
+				die "Unclosed quote on line $n of $FILE (multi-line values need a YAML file)."
+			v="${v:1:${#v}-2}"
 		fi
+		add_entry "$kind" "$k" "$v" "line $n of $FILE"
 	done <"$FILE"
 }
 
-load_secrets_inline() {
+load_inline() {
+	local pair kind pairs n=0
+	kind="$(default_kind)"
+	[[ "$INLINE" != *$'\n'* ]] || die "Inline values cannot span lines; use a YAML file."
 	IFS=',' read -ra pairs <<<"$INLINE"
 	for pair in "${pairs[@]}"; do
+		n=$((n + 1))
 		[[ -z "$pair" ]] && continue
-		if [[ "$pair" =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]]; then
-			SECRETS["${BASH_REMATCH[1]}"]="${BASH_REMATCH[2]}"
+		if [[ "$pair" == *=* ]]; then
+			add_entry "$kind" "${pair%%=*}" "${pair#*=}" "inline entry $n"
+		elif [[ "$COMMAND" == delete ]]; then
+			add_entry "$kind" "$pair" "" "inline entry $n"
 		else
-			warn "Skipping invalid inline pair: $pair"
+			die "Inline entry $n has no '=' (values with commas need a file)."
 		fi
 	done
 }
 
-load_secrets() {
-	if [[ -n "$FILE" && -f "$FILE" ]]; then
-		if is_yaml_file; then load_secrets_from_yaml; else load_secrets_from_envfile; fi
+load_entries() {
+	# The default file is only used when nothing else was asked for
+	if [[ -z "$FILE" && -z "$INLINE" ]]; then FILE="$DEFAULT_FILE"; fi
+	if [[ -n "$FILE" ]]; then
+		[[ -f "$FILE" ]] || die "File not found: $FILE"
+		case "${FILE##*.}" in
+		yml | yaml) load_from_map_file ;;
+		toml)
+			PARSER=tomlq
+			load_from_map_file
+			;;
+		*) load_from_envfile ;;
+		esac
 	fi
-	[[ -n "$INLINE" ]] && load_secrets_inline
-	((${#SECRETS[@]} > 0)) || die "No secrets found. Provide --file or --inline."
+	if [[ -n "$INLINE" ]]; then load_inline; fi
+	((${#SECRET_NAMES[@]} + ${#VAR_NAMES[@]} > 0)) || die "No entries found. Provide --file or --inline."
 }
 
 confirm() {
 	[[ "$CONFIRM_YES" == true ]] && return 0
-	read -r -p "${BOLD}Are you sure? (y/N): ${NC}" ans
+	local ans
+	read -r -p "${BOLD}Are you sure? (y/N): ${NC}" ans || return 1
 	[[ "$ans" == "y" || "$ans" == "Y" ]]
 }
 
-# Pretty aligned progress: key padding
-pad_right() {
-	local s="$1" width="$2"
-	printf "%-*s" "$width" "$s"
+# gh_scoped <secret|variable> <args...>
+gh_scoped() {
+	local kind="$1"
+	shift
+	local scope=(--repo "$REPO")
+	if [[ -n "$ENV" ]]; then scope+=(--env "$ENV"); fi
+	gh "$kind" "$@" "${scope[@]}"
+}
+
+# remote_names <secret|variable>
+remote_names() {
+	gh_scoped "$1" list --json name -q '.[].name' || die "Cannot list ${1}s of '$REPO'."
+}
+
+# report <action> <secret|variable> <name> <status>
+report() {
+	printf "• %-8s %-9s %-32s %s\n" "$1" "$2" "$3" "$4"
+}
+
+set_entry() {
+	local kind="$1" name="$2" value="$3"
+	if [[ "$DRY_RUN" == true ]]; then
+		report set "$kind" "$name" "dry-run"
+	# the value goes through stdin so it never shows up in the process list
+	elif printf '%s' "$value" | gh_scoped "$kind" set "$name" >/dev/null 2>&1; then
+		report set "$kind" "$name" "${GREEN}ok${NC}"
+	else
+		report set "$kind" "$name" "${RED}fail${NC}"
+		FAILED=$((FAILED + 1))
+	fi
+}
+
+delete_entry() {
+	local kind="$1" name="$2"
+	if [[ "$DRY_RUN" == true ]]; then
+		report delete "$kind" "$name" "dry-run"
+	elif gh_scoped "$kind" delete "$name" >/dev/null 2>&1; then
+		report delete "$kind" "$name" "${GREEN}ok${NC}"
+	else
+		report delete "$kind" "$name" "${YELLOW}skip${NC}"
+		FAILED=$((FAILED + 1))
+	fi
+}
+
+sorted() { if (($#)); then printf '%s\n' "$@" | sort; fi; }
+
+finish() {
+	if ((FAILED > 0)); then die "$FAILED operation(s) failed."; fi
+	if [[ "$DRY_RUN" == true ]]; then success "Dry run completed."; else success "$1"; fi
 }
 
 # ===================================
 # COMMANDS
 # ===================================
-cmd_help() {
+# Delete what exists remotely but not in the input, for each kind the input declares
+prune_missing() {
+	local kind name names remote stale=()
+	for kind in secret variable; do
+		if [[ "$kind" == secret ]]; then
+			((${#SECRET_NAMES[@]})) || continue
+		else
+			((${#VAR_NAMES[@]})) || continue
+		fi
+		remote="$(remote_names "$kind")"
+		mapfile -t names <<<"$remote"
+		for name in "${names[@]}"; do
+			[[ -z "$name" ]] && continue
+			if [[ "$kind" == secret ]]; then
+				[[ -n "${SECRET_NAMES[${name^^}]:-}" ]] && continue
+			else
+				[[ -n "${VAR_NAMES[${name^^}]:-}" ]] && continue
+			fi
+			stale+=("$kind $name")
+		done
+	done
+	if ((${#stale[@]} == 0)); then
+		log "Nothing to prune."
+		return
+	fi
+	printf "\n${BOLD}Not in %s, to be deleted:${NC}\n" "$FILE"
+	printf '  %s\n' "${stale[@]}"
+	if [[ "$DRY_RUN" != true ]]; then confirm || die "Aborted: nothing was pruned."; fi
+	for name in "${stale[@]}"; do
+		delete_entry "${name%% *}" "${name#* }"
+	done
+}
+
+cmd_apply() {
+	if [[ "$PRUNE" == true && -z "$FILE" ]]; then die "--prune needs a file."; fi
+	log "Applying ${#SECRETS[@]} secret(s) and ${#VARS[@]} variable(s)"
+	local name
+	for name in $(sorted "${!SECRETS[@]}"); do set_entry secret "$name" "${SECRETS[$name]}"; done
+	for name in $(sorted "${!VARS[@]}"); do set_entry variable "$name" "${VARS[$name]}"; done
+	# never delete anything after a partial upload
+	if ((FAILED > 0)); then die "$FAILED operation(s) failed."; fi
+	if [[ "$PRUNE" == true ]]; then prune_missing; fi
+	finish "Apply completed."
+}
+
+cmd_delete() {
+	log "Deleting ${#SECRET_NAMES[@]} secret(s) and ${#VAR_NAMES[@]} variable(s)"
+	local name
+	for name in $(sorted "${!SECRET_NAMES[@]}"); do delete_entry secret "$name"; done
+	for name in $(sorted "${!VAR_NAMES[@]}"); do delete_entry variable "$name"; done
+	finish "Delete completed."
+}
+
+cmd_list() {
+	if [[ "$VARS_ONLY" != true ]]; then
+		printf "\n${BOLD}Secrets${NC}\n"
+		gh_scoped secret list
+	fi
+	printf "\n${BOLD}Variables${NC}\n"
+	gh_scoped variable list
+}
+
+cmd_purge() {
+	local kind=secret name names remote
+	if [[ "$VARS_ONLY" == true ]]; then kind=variable; fi
+	log "This will permanently delete ALL ${kind}s in ${ENV:+environment '$ENV' of }'$REPO'."
+	if [[ "$DRY_RUN" != true ]]; then confirm || die "Aborted."; fi
+	remote="$(remote_names "$kind")"
+	mapfile -t names <<<"$remote"
+	for name in "${names[@]}"; do
+		if [[ -n "$name" ]]; then delete_entry "$kind" "$name"; fi
+	done
+	finish "Purge completed."
+}
+
+# ===================================
+# HELP & VERSION
+# ===================================
+show_help() {
 	cat <<EOF
-${BOLD}${SCRIPT_NAME}${NC} - Manage GitHub repo/environment secrets
+
+${BOLD}${SCRIPT_NAME}${NC} - ${DESCRIPTION}
 
 ${BOLD}USAGE:${NC}
   $SCRIPT_NAME [OPTIONS] COMMAND
 
 ${BOLD}COMMANDS:${NC}
-  ${GREEN}apply${NC}    Create/update secrets from file/inline
-  ${GREEN}delete${NC}   Delete secrets from file/inline
-  ${GREEN}list${NC}     List secrets in repo or environment
-  ${GREEN}purge${NC}    Delete ALL secrets in scope (danger)
-  ${GREEN}help${NC}     Show this help
-  ${GREEN}version${NC}  Show version
+  ${GREEN}apply${NC}     Create/update secrets and variables
+  ${GREEN}delete${NC}    Delete the ones named in the file or inline
+  ${GREEN}list${NC}      List secrets and variables
+  ${GREEN}purge${NC}     Delete ALL secrets (--vars: all variables)
+  ${GREEN}help${NC}      Show this help
+  ${GREEN}version${NC}   Show the version
 
 ${BOLD}OPTIONS:${NC}
-  ${YELLOW}-r, --repo${NC} owner/repo            Target repository
-  ${YELLOW}-e, --env${NC}  environment           Target environment
-  ${YELLOW}-f, --file${NC} path                  Secrets file (.yaml/.yml or .env)
-  ${YELLOW}-i, --inline${NC} "K=V,K2=V2"         Inline secrets
-  ${YELLOW}--yes${NC}                            Skip confirmation (for purge)
-  ${YELLOW}-q, --quiet${NC}                      Minimize output
-  ${YELLOW}-d, --debug${NC}                      Enable debug
-  ${YELLOW}-h, --help${NC}                       Show help
-  ${YELLOW}-v, --version${NC}                    Show version
+  -r, --repo OWNER/REPO   Repository (default: detected)
+  -e, --env NAME          Deployment environment
+  -f, --file PATH         YAML, TOML or .env file (default: $DEFAULT_FILE, unless --inline is given)
+  -i, --inline LIST       KEY=value,KEY2=value2 (delete also takes bare names)
+      --vars              Treat inline and .env entries as variables (list/purge: variables only)
+      --prune             With apply: delete remote entries missing from the file
+      --dry-run           Show what would change
+      --yes               Do not ask for confirmation
+  -q, --quiet             Less output
+  -d, --debug             Debug output
+
+${BOLD}FILE FORMAT:${NC}
+  YAML and TOML files hold two sections, secrets and vars. .env files are secrets (--vars: variables).
+  Commented-out entries are ignored, and removed remotely by --prune.
+
+    secrets:                    [secrets]
+      API_TOKEN: abc            API_TOKEN = "abc"
+    vars:                       [vars]
+      APP_ENV: prod             APP_ENV = "prod"
+
+${BOLD}EXAMPLES:${NC}
+  $SCRIPT_NAME apply
+  $SCRIPT_NAME apply -f secrets.toml
+  $SCRIPT_NAME apply --prune --dry-run
+  $SCRIPT_NAME delete -i OLD_TOKEN
+  $SCRIPT_NAME apply --vars -i APP_ENV=prod
+
 EOF
 }
 
-cmd_version() {
-	printf "%s %s\n" "$SCRIPT_NAME" "$VERSION"
-}
-
-cmd_apply() {
-	require_command gh "gh (https://cli.github.com/)"
-	mapfile -t keys < <(printf "%s\n" "${!SECRETS[@]}" | sort)
-	local maxlen=0 k
-	for k in "${keys[@]}"; do ((${#k} > maxlen)) && maxlen=${#k}; done
-	printf "\n${BOLD}Applying %d secret(s)${NC}\n" "${#keys[@]}"
-	for k in "${keys[@]}"; do
-		local label="Setting secret:"
-		printf "• %s %s  " "$(pad_right "$label" 16)" "$(pad_right "$k" "$maxlen")"
-		if [[ -n "$ENV" ]]; then
-			if gh secret set "$k" --env "$ENV" --body "${SECRETS[$k]}" --repo "$REPO" >/dev/null 2>&1; then
-				printf "${GREEN}ok${NC}\n"
-			else
-				printf "${RED}fail${NC}\n"
-			fi
-		else
-			if gh secret set "$k" --body "${SECRETS[$k]}" --repo "$REPO" >/dev/null 2>&1; then
-				printf "${GREEN}ok${NC}\n"
-			else
-				printf "${RED}fail${NC}\n"
-			fi
-		fi
-	done
-	success "Secrets applied."
-}
-
-cmd_delete() {
-	require_command gh "gh (https://cli.github.com/)"
-	mapfile -t keys < <(printf "%s\n" "${!SECRETS[@]}" | sort)
-	local maxlen=0 k
-	for k in "${keys[@]}"; do ((${#k} > maxlen)) && maxlen=${#k}; done
-
-	printf "\n${BOLD}Deleting %d secret(s)${NC}\n" "${#keys[@]}"
-	for k in "${keys[@]}"; do
-		local label="Deleting:"
-		printf "• %s %s  " "$(pad_right "$label" 16)" "$(pad_right "$k" "$maxlen")"
-		if [[ -n "$ENV" ]]; then
-			if gh secret delete "$k" --env "$ENV" --repo "$REPO" >/dev/null 2>&1; then
-				printf "${GREEN}ok${NC}\n"
-			else
-				printf "${YELLOW}skip${NC}\n"
-			fi
-		else
-			if gh secret delete "$k" --repo "$REPO" >/dev/null 2>&1; then
-				printf "${GREEN}ok${NC}\n"
-			else
-				printf "${YELLOW}skip${NC}\n"
-			fi
-		fi
-	done
-	success "Delete completed."
-}
-
-cmd_list() {
-	require_command gh "gh (https://cli.github.com/)"
-	if [[ -n "$ENV" ]]; then
-		printf "\n${BOLD}Environment secrets for '%s' in '%s'${NC}\n" "$ENV" "$REPO"
-		gh secret list --env "$ENV" --repo "$REPO"
-	else
-		printf "\n${BOLD}Repository secrets for '%s'${NC}\n" "$REPO"
-		gh secret list --repo "$REPO"
-	fi
-}
-
-cmd_purge() {
-	require_command gh "gh (https://cli.github.com/)"
-	local scope=(--repo "$REPO")
-	[[ -n "$ENV" ]] && scope+=(--env "$ENV")
-	log "This will permanently delete ALL secrets in ${ENV:+environment '$ENV' of }'$REPO'."
-	confirm || die "Aborted."
-	mapfile -t names < <(gh secret list "${scope[@]}" --json name -q '.[].name')
-	((${#names[@]})) || {
-		log "No secrets to delete."
-		return
-	}
-	local maxlen=0 n
-	for n in "${names[@]}"; do ((${#n} > maxlen)) && maxlen=${#n}; done
-	printf "\n${BOLD}Purging %d secret(s)${NC}\n" "${#names[@]}"
-	for n in "${names[@]}"; do
-		printf "• %s %s  " "$(pad_right "Deleting:" 16)" "$(pad_right "$n" "$maxlen")"
-		if gh secret delete "$n" "${scope[@]}" >/dev/null 2>&1; then
-			printf "${GREEN}ok${NC}\n"
-		else
-			printf "${YELLOW}skip${NC}\n"
-		fi
-	done
-	success "Purge completed."
+show_version() {
+	printf '%s %s\n' "$SCRIPT_NAME" "$VERSION"
 }
 
 # ===================================
@@ -299,6 +416,18 @@ parse_arguments() {
 			INLINE="${2:?Missing value for $1}"
 			shift 2
 			;;
+		--vars)
+			VARS_ONLY=true
+			shift
+			;;
+		--prune)
+			PRUNE=true
+			shift
+			;;
+		--dry-run)
+			DRY_RUN=true
+			shift
+			;;
 		--yes)
 			CONFIRM_YES=true
 			shift
@@ -312,17 +441,19 @@ parse_arguments() {
 			shift
 			;;
 		-h | --help)
-			cmd_help
+			show_help
 			exit 0
 			;;
 		-v | --version)
-			cmd_version
+			show_version
 			exit 0
 			;;
 		-*)
 			die "Unknown option: $1"
 			;;
 		*)
+			[[ -z "$COMMAND" ]] || die "Unexpected argument: $1"
+			COMMAND="$1"
 			shift
 			;;
 		esac
@@ -333,40 +464,23 @@ parse_arguments() {
 # MAIN
 # ===================================
 main() {
-	local command="${1:-help}"
 	parse_arguments "$@"
 
-	# Execute command	parse_arguments "$@"
-	REPO="$(detect_repo)"
-
-	# Execute command
-	case "$command" in
-	apply)
+	case "${COMMAND:-help}" in
+	help) show_help ;;
+	version) show_version ;;
+	apply | delete | list | purge)
+		require_command gh "https://cli.github.com/"
+		REPO="$(detect_repo)"
+		if [[ "$COMMAND" == list ]]; then
+			cmd_list
+			return
+		fi
+		if [[ "$COMMAND" != purge ]]; then load_entries; else FILE=""; fi
 		print_summary
-		load_secrets
-		cmd_apply
+		"cmd_$COMMAND"
 		;;
-	delete)
-		print_summary
-		load_secrets
-		cmd_delete
-		;;
-	list)
-		cmd_list
-		;;
-	purge)
-		print_summary
-		cmd_purge
-		;;
-	help)
-		cmd_help
-		;;
-	version)
-		cmd_version
-		;;
-	*)
-		die "Unknown command: '$command'. Use '$SCRIPT_NAME help'."
-		;;
+	*) die "Unknown command: '$COMMAND'. Use '$SCRIPT_NAME help'." ;;
 	esac
 }
 
